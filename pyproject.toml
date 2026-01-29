@@ -28,6 +28,24 @@ disallow_incomplete_defs = true
 strict_equality = true
 strict_concatenate = true
 
+[tool.pyright]
+include = ["tests", "utilities", "libs"]
+exclude = [
+  "**/__pycache__",
+  ".git",
+  ".venv",
+  ".mypy_cache",
+  ".tox",
+]
+venvPath = "."
+venv = ".venv"
+pythonVersion = "3.14"
+typeCheckingMode = "basic"
+reportMissingImports = true
+reportMissingTypeStubs = false
+reportUnusedImport = true
+reportUnusedVariable = true
+reportDuplicateImport = true
 
 [project]
 name = "openshift-virtualization-tests-4.21"
