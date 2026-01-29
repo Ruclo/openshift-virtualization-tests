@@ -1,0 +1,1 @@
+# Common instancetypes deployment tests
