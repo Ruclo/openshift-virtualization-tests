@@ -21,8 +21,8 @@ from utilities.constants import (
     TIMEOUT_1MIN,
     TIMEOUT_2MIN,
     TIMEOUT_5MIN,
-    TIMEOUT_10MIN,
     TIMEOUT_5SEC,
+    TIMEOUT_10MIN,
 )
 from utilities.storage import run_command_on_cirros_vm_and_check_output
 from utilities.virt import VirtualMachineForTests, running_vm
@@ -134,8 +134,7 @@ def verify_vm_not_running(vm):
         if vmi.exists:
             LOGGER.warning(f"VMI {vmi.name} exists with phase: {vmi.instance.status.phase}")
             assert vmi.instance.status.phase != VirtualMachineInstance.Status.RUNNING, (
-                f"VM {vm.name} should not be running during restore, "
-                f"but VMI phase is {vmi.instance.status.phase}"
+                f"VM {vm.name} should not be running during restore, but VMI phase is {vmi.instance.status.phase}"
             )
     except Exception as ex:
         # VMI not existing is expected during restore
@@ -157,8 +156,7 @@ def verify_restore_complete(restore, timeout=TIMEOUT_10MIN):
     restore.wait_restore_done(timeout=timeout)
     restore_status = restore.instance.status
     assert restore_status.complete is True, (
-        f"VirtualMachineRestore {restore.name} did not complete. "
-        f"Status: complete={restore_status.complete}"
+        f"VirtualMachineRestore {restore.name} did not complete. Status: complete={restore_status.complete}"
     )
     LOGGER.info(f"VirtualMachineRestore {restore.name} completed successfully")
 
@@ -273,9 +271,7 @@ class TestSnapshotRestoreWithRunStrategy:
 
             # Explicitly verify complete status
             restore_status = restore.instance.status
-            assert restore_status.complete is True, (
-                f"Restore should be complete. Status: {restore_status}"
-            )
+            assert restore_status.complete is True, f"Restore should be complete. Status: {restore_status}"
             LOGGER.info(f"VirtualMachineRestore completed: {restore_status}")
 
     @pytest.mark.parametrize(
@@ -392,8 +388,7 @@ class TestSnapshotRestoreWithRunStrategy:
             # Verify VM is running
             assert vm.vmi.exists, f"VMI should exist after starting VM {vm.name}"
             assert vm.vmi.instance.status.phase == VirtualMachineInstance.Status.RUNNING, (
-                f"VM {vm.name} should be running after manual start, "
-                f"but phase is {vm.vmi.instance.status.phase}"
+                f"VM {vm.name} should be running after manual start, but phase is {vm.vmi.instance.status.phase}"
             )
             LOGGER.info(f"VM {vm.name} started successfully after restore")
 
@@ -444,7 +439,7 @@ class TestSnapshotRestoreWithRunStrategy:
         ) as restore:
             # Verify restore completes
             verify_restore_complete(restore)
-            LOGGER.info(f"Restore successful for VM with Always strategy")
+            LOGGER.info("Restore successful for VM with Always strategy")
 
     @pytest.mark.parametrize(
         "cirros_vm_with_run_strategy",
@@ -503,8 +498,7 @@ class TestSnapshotRestoreWithRunStrategy:
                 timeout=TIMEOUT_2MIN,
             )
             assert vm.instance.spec.runStrategy == expected_strategy, (
-                f"runStrategy should be {expected_strategy} after restore, "
-                f"got {vm.instance.spec.runStrategy}"
+                f"runStrategy should be {expected_strategy} after restore, got {vm.instance.spec.runStrategy}"
             )
 
 
@@ -589,7 +583,7 @@ class TestSnapshotRestoreE2E:
                 command=f"cat {TEST_FILE_PATH}",
                 expected_result=TEST_FILE_CONTENT,
             )
-            LOGGER.info(f"Data validation successful: test file content matches")
+            LOGGER.info("Data validation successful: test file content matches")
 
             # Verify VM functions correctly (can execute commands)
             run_command_on_cirros_vm_and_check_output(
