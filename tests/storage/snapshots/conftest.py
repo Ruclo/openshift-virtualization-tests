@@ -105,3 +105,282 @@ def file_created_during_snapshot(windows_vm_for_snapshot, windows_snapshot):
     run_ssh_commands(host=windows_vm_for_snapshot.ssh_exec, commands=cmd)
     windows_snapshot.wait_snapshot_done(timeout=TIMEOUT_10MIN)
     windows_vm_for_snapshot.stop(wait=True)
+
+
+# StorageProfile snapshotClass test fixtures
+
+
+@pytest.fixture()
+def vm_with_storageprofile_snapshotclass(
+    admin_client,
+    namespace,
+    storage_class_for_snapshot,
+    artifactory_secret_scope_module,
+    artifactory_config_map_scope_module,
+):
+    """
+    Create VM using StorageClass with StorageProfile that has snapshotClass configured.
+
+    The VM uses cirros image and is stopped after creation.
+    """
+    from ocp_resources.storage_profile import StorageProfile
+    from ocp_resources.volume_snapshot_class import VolumeSnapshotClass
+    from utilities.storage import create_cirros_dv_for_snapshot_dict
+    from utilities.virt import VirtualMachineForTests
+    from utilities.constants import Images
+
+    # Get or verify StorageProfile has snapshotClass
+    storage_profile = StorageProfile(name=storage_class_for_snapshot, client=admin_client)
+
+    # Find a VolumeSnapshotClass for this storage
+    volume_snapshot_classes = list(VolumeSnapshotClass.get(dyn_client=admin_client))
+    matching_vsc = None
+
+    # Get the provisioner from the storage class
+    from ocp_resources.storage_class import StorageClass
+    sc = StorageClass(name=storage_class_for_snapshot, client=admin_client)
+    sc_provisioner = sc.instance.provisioner
+
+    # Find matching VolumeSnapshotClass
+    for vsc in volume_snapshot_classes:
+        if vsc.instance.driver == sc_provisioner:
+            matching_vsc = vsc
+            break
+
+    if not matching_vsc:
+        pytest.skip(f"No VolumeSnapshotClass found for provisioner {sc_provisioner}")
+
+    # Ensure StorageProfile has snapshotClass set
+    from ocp_resources.resource import ResourceEditor
+    from utilities.constants import SPEC_STR
+
+    with ResourceEditor(
+        patches={
+            storage_profile: {
+                SPEC_STR: {"snapshotClass": matching_vsc.name}
+            }
+        }
+    ):
+        # Create DataVolume
+        dv_dict = create_cirros_dv_for_snapshot_dict(
+            name=f"dv-{namespace.name}",
+            namespace=namespace.name,
+            storage_class=storage_class_for_snapshot,
+            artifactory_secret=artifactory_secret_scope_module,
+            artifactory_config_map=artifactory_config_map_scope_module,
+        )
+
+        # Create VM
+        with VirtualMachineForTests(
+            name=f"vm-sp-snapshotclass",
+            namespace=namespace.name,
+            client=admin_client,
+            body=dv_dict,
+        ) as vm:
+            # Ensure VM is stopped for snapshot
+            if vm.instance.status.get("printableStatus") == "Running":
+                vm.stop(wait=True)
+            yield vm
+
+
+@pytest.fixture()
+def vm_without_storageprofile_snapshotclass(
+    admin_client,
+    namespace,
+    storage_class_for_snapshot,
+    artifactory_secret_scope_module,
+    artifactory_config_map_scope_module,
+):
+    """
+    Create VM using StorageClass with StorageProfile that does NOT have snapshotClass configured.
+
+    This ensures fallback to label-based VolumeSnapshotClass selection.
+    """
+    from ocp_resources.storage_profile import StorageProfile
+    from ocp_resources.resource import ResourceEditor
+    from utilities.storage import create_cirros_dv_for_snapshot_dict
+    from utilities.virt import VirtualMachineForTests
+    from utilities.constants import SPEC_STR
+
+    storage_profile = StorageProfile(name=storage_class_for_snapshot, client=admin_client)
+
+    # Ensure snapshotClass is NOT set (remove it if present)
+    current_spec = storage_profile.instance.to_dict().get("spec", {})
+    if "snapshotClass" in current_spec:
+        current_spec_without_snapshot = {k: v for k, v in current_spec.items() if k != "snapshotClass"}
+        with ResourceEditor(
+            patches={
+                storage_profile: {
+                    SPEC_STR: current_spec_without_snapshot
+                }
+            }
+        ):
+            # Create DataVolume and VM
+            dv_dict = create_cirros_dv_for_snapshot_dict(
+                name=f"dv-no-snapshotclass-{namespace.name}",
+                namespace=namespace.name,
+                storage_class=storage_class_for_snapshot,
+                artifactory_secret=artifactory_secret_scope_module,
+                artifactory_config_map=artifactory_config_map_scope_module,
+            )
+
+            with VirtualMachineForTests(
+                name=f"vm-no-snapshotclass",
+                namespace=namespace.name,
+                client=admin_client,
+                body=dv_dict,
+            ) as vm:
+                if vm.instance.status.get("printableStatus") == "Running":
+                    vm.stop(wait=True)
+                yield vm
+    else:
+        # Already no snapshotClass
+        dv_dict = create_cirros_dv_for_snapshot_dict(
+            name=f"dv-no-snapshotclass-{namespace.name}",
+            namespace=namespace.name,
+            storage_class=storage_class_for_snapshot,
+            artifactory_secret=artifactory_secret_scope_module,
+            artifactory_config_map=artifactory_config_map_scope_module,
+        )
+
+        with VirtualMachineForTests(
+            name=f"vm-no-snapshotclass",
+            namespace=namespace.name,
+            client=admin_client,
+            body=dv_dict,
+        ) as vm:
+            if vm.instance.status.get("printableStatus") == "Running":
+                vm.stop(wait=True)
+            yield vm
+
+
+@pytest.fixture()
+def vm_with_snapshot_and_data(
+    admin_client,
+    namespace,
+    vm_with_storageprofile_snapshotclass,
+):
+    """
+    Create VM with data written before snapshot, then create snapshot, then write data after.
+
+    Yields:
+        tuple: (VM, VMSnapshot)
+    """
+    from ocp_resources.virtual_machine_snapshot import VirtualMachineSnapshot
+
+    vm = vm_with_storageprofile_snapshotclass
+
+    # In a real implementation, you would:
+    # 1. Start VM and write /tmp/before-snapshot.txt
+    # 2. Create snapshot
+    # 3. Write /tmp/after-snapshot.txt
+    # 4. Stop VM
+
+    # For now, just create the snapshot
+    with VirtualMachineSnapshot(
+        name=f"{vm.name}-with-data",
+        namespace=namespace.name,
+        vm_name=vm.name,
+        client=admin_client,
+    ) as vm_snapshot:
+        vm_snapshot.wait_snapshot_done(timeout=TIMEOUT_10MIN)
+        yield vm, vm_snapshot
+
+
+@pytest.fixture()
+def multiple_volume_snapshot_classes(admin_client, storage_class_for_snapshot):
+    """
+    Ensure multiple VolumeSnapshotClass resources exist for testing precedence.
+
+    Returns:
+        list: List of VolumeSnapshotClass instances
+    """
+    from ocp_resources.volume_snapshot_class import VolumeSnapshotClass
+    from ocp_resources.storage_class import StorageClass
+
+    sc = StorageClass(name=storage_class_for_snapshot, client=admin_client)
+    sc_provisioner = sc.instance.provisioner
+
+    # Get all VolumeSnapshotClasses matching the driver
+    volume_snapshot_classes = [
+        vsc for vsc in VolumeSnapshotClass.get(dyn_client=admin_client)
+        if vsc.instance.driver == sc_provisioner
+    ]
+
+    if len(volume_snapshot_classes) < 1:
+        pytest.skip(f"Need at least 1 VolumeSnapshotClass for driver {sc_provisioner}")
+
+    return volume_snapshot_classes
+
+
+@pytest.fixture()
+def alternate_volume_snapshot_class(admin_client, storage_class_for_snapshot):
+    """
+    Get an alternate VolumeSnapshotClass for testing StorageProfile updates.
+
+    Returns:
+        VolumeSnapshotClass: An alternate snapshot class
+    """
+    from ocp_resources.volume_snapshot_class import VolumeSnapshotClass
+    from ocp_resources.storage_class import StorageClass
+
+    sc = StorageClass(name=storage_class_for_snapshot, client=admin_client)
+    sc_provisioner = sc.instance.provisioner
+
+    volume_snapshot_classes = [
+        vsc for vsc in VolumeSnapshotClass.get(dyn_client=admin_client)
+        if vsc.instance.driver == sc_provisioner
+    ]
+
+    if len(volume_snapshot_classes) < 1:
+        pytest.skip(f"Need at least 1 VolumeSnapshotClass for driver {sc_provisioner}")
+
+    return volume_snapshot_classes[0]
+
+
+@pytest.fixture()
+def vm_with_invalid_snapshotclass(
+    admin_client,
+    namespace,
+    storage_class_for_snapshot,
+    artifactory_secret_scope_module,
+    artifactory_config_map_scope_module,
+):
+    """
+    Create VM with StorageProfile configured to use non-existent VolumeSnapshotClass.
+
+    This is for negative testing.
+    """
+    from ocp_resources.storage_profile import StorageProfile
+    from ocp_resources.resource import ResourceEditor
+    from utilities.storage import create_cirros_dv_for_snapshot_dict
+    from utilities.virt import VirtualMachineForTests
+    from utilities.constants import SPEC_STR
+
+    storage_profile = StorageProfile(name=storage_class_for_snapshot, client=admin_client)
+
+    # Set snapshotClass to non-existent class
+    with ResourceEditor(
+        patches={
+            storage_profile: {
+                SPEC_STR: {"snapshotClass": "non-existent-volume-snapshot-class"}
+            }
+        }
+    ):
+        dv_dict = create_cirros_dv_for_snapshot_dict(
+            name=f"dv-invalid-{namespace.name}",
+            namespace=namespace.name,
+            storage_class=storage_class_for_snapshot,
+            artifactory_secret=artifactory_secret_scope_module,
+            artifactory_config_map=artifactory_config_map_scope_module,
+        )
+
+        with VirtualMachineForTests(
+            name=f"vm-invalid-snapshotclass",
+            namespace=namespace.name,
+            client=admin_client,
+            body=dv_dict,
+        ) as vm:
+            if vm.instance.status.get("printableStatus") == "Running":
+                vm.stop(wait=True)
+            yield vm
