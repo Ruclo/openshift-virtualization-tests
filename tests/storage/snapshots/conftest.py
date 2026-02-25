@@ -6,10 +6,19 @@ Pytest conftest file for CNV Storage snapshots tests
 
 import logging
 import shlex
+from contextlib import contextmanager
 
 import pytest
 from ocp_resources.datavolume import DataVolume
 from ocp_resources.role_binding import RoleBinding
+from ocp_resources.virtual_machine import VirtualMachine
+from ocp_resources.virtual_machine_cluster_instancetype import (
+    VirtualMachineClusterInstancetype,
+)
+from ocp_resources.virtual_machine_cluster_preference import (
+    VirtualMachineClusterPreference,
+)
+from ocp_resources.virtual_machine_restore import VirtualMachineRestore
 from ocp_resources.virtual_machine_snapshot import VirtualMachineSnapshot
 from pyhelper_utils.shell import run_ssh_commands
 
@@ -20,7 +29,15 @@ from tests.storage.utils import (
     create_windows_directory,
     set_permissions,
 )
-from utilities.constants import TIMEOUT_10MIN, UNPRIVILEGED_USER
+from utilities.constants import (
+    OS_FLAVOR_RHEL,
+    RHEL10_PREFERENCE,
+    TIMEOUT_10MIN,
+    U1_SMALL,
+    UNPRIVILEGED_USER,
+)
+from utilities.storage import data_volume_template_with_source_ref_dict, write_file_via_ssh
+from utilities.virt import VirtualMachineForTests, running_vm
 
 LOGGER = logging.getLogger(__name__)
 
@@ -106,3 +123,167 @@ def file_created_during_snapshot(windows_vm_for_snapshot, windows_snapshot):
     run_ssh_commands(host=windows_vm_for_snapshot.ssh_exec, commands=cmd)
     windows_snapshot.wait_snapshot_done(timeout=TIMEOUT_10MIN)
     windows_vm_for_snapshot.stop(wait=True)
+
+
+@contextmanager
+def _snapshot_vm_for_strategy(admin_client, namespace, run_strategy, data_source, storage_class):
+    """
+    Create VM with specified run strategy, start it, take snapshot, and stop it.
+
+    Yields:
+        tuple: (VirtualMachineForTests, VirtualMachineSnapshot)
+    """
+    with VirtualMachineForTests(
+        name=f"vm-snap-{run_strategy.lower()}",
+        namespace=namespace.name,
+        client=admin_client,
+        run_strategy=run_strategy,
+        os_flavor=OS_FLAVOR_RHEL,
+        vm_instance_type=VirtualMachineClusterInstancetype(client=admin_client, name=U1_SMALL),
+        vm_preference=VirtualMachineClusterPreference(client=admin_client, name=RHEL10_PREFERENCE),
+        data_volume_template=data_volume_template_with_source_ref_dict(
+            data_source=data_source,
+            storage_class=storage_class,
+        ),
+    ) as vm:
+        running_vm(vm=vm)
+        vm.stop(wait=True)
+        with VirtualMachineSnapshot(
+            name=f"snapshot-{vm.name}",
+            namespace=vm.namespace,
+            vm_name=vm.name,
+            client=admin_client,
+        ) as snapshot:
+            snapshot.wait_snapshot_done(timeout=TIMEOUT_10MIN)
+            yield vm, snapshot
+
+
+@pytest.fixture(scope="class")
+def rerun_on_failure_vm_with_snapshot(
+    admin_client,
+    namespace,
+    rhel10_data_source_scope_session,
+    snapshot_storage_class_name_scope_module,
+):
+    """VM with runStrategy RerunOnFailure, snapshotted and stopped."""
+    with _snapshot_vm_for_strategy(
+        admin_client=admin_client,
+        namespace=namespace,
+        run_strategy=VirtualMachine.RunStrategy.RERUNONFAILURE,
+        data_source=rhel10_data_source_scope_session,
+        storage_class=snapshot_storage_class_name_scope_module,
+    ) as result:
+        yield result
+
+
+@pytest.fixture(scope="class")
+def run_strategy_vm_with_snapshot(
+    request,
+    admin_client,
+    namespace,
+    rhel10_data_source_scope_session,
+    snapshot_storage_class_name_scope_module,
+):
+    """VM with parametrized run strategy, snapshotted and stopped."""
+    with _snapshot_vm_for_strategy(
+        admin_client=admin_client,
+        namespace=namespace,
+        run_strategy=request.param,
+        data_source=rhel10_data_source_scope_session,
+        storage_class=snapshot_storage_class_name_scope_module,
+    ) as result:
+        yield result
+
+
+@pytest.fixture(scope="class")
+def data_integrity_restored_vm(
+    admin_client,
+    namespace,
+    rhel10_data_source_scope_session,
+    snapshot_storage_class_name_scope_module,
+):
+    """VM with pre-snapshot file, post-snapshot file, restored, and started.
+
+    After restore, pre-snapshot file should exist and post-snapshot file should not.
+    """
+    with VirtualMachineForTests(
+        name="vm-snap-data-integrity",
+        namespace=namespace.name,
+        client=admin_client,
+        run_strategy=VirtualMachine.RunStrategy.RERUNONFAILURE,
+        os_flavor=OS_FLAVOR_RHEL,
+        vm_instance_type=VirtualMachineClusterInstancetype(client=admin_client, name=U1_SMALL),
+        vm_preference=VirtualMachineClusterPreference(client=admin_client, name=RHEL10_PREFERENCE),
+        data_volume_template=data_volume_template_with_source_ref_dict(
+            data_source=rhel10_data_source_scope_session,
+            storage_class=snapshot_storage_class_name_scope_module,
+        ),
+    ) as vm:
+        running_vm(vm=vm)
+        write_file_via_ssh(vm=vm, filename="original.txt", content="data-before-snapshot")
+        with VirtualMachineSnapshot(
+            name=f"snapshot-{vm.name}",
+            namespace=vm.namespace,
+            vm_name=vm.name,
+            client=admin_client,
+        ) as snapshot:
+            snapshot.wait_snapshot_done(timeout=TIMEOUT_10MIN)
+            write_file_via_ssh(vm=vm, filename="after.txt", content="post-snapshot")
+            vm.stop(wait=True)
+            with VirtualMachineRestore(
+                client=admin_client,
+                name=f"restore-{vm.name}",
+                namespace=vm.namespace,
+                vm_name=vm.name,
+                snapshot_name=snapshot.name,
+            ) as vm_restore:
+                vm_restore.wait_restore_done(timeout=TIMEOUT_10MIN)
+                running_vm(vm=vm, ssh_timeout=TIMEOUT_10MIN)
+                yield vm
+
+
+@pytest.fixture(scope="class")
+def multiple_snapshots_vm(
+    admin_client,
+    namespace,
+    rhel10_data_source_scope_session,
+    snapshot_storage_class_name_scope_module,
+):
+    """VM with two snapshots taken at different data states, stopped.
+
+    Snapshot-1 captured after writing state1.txt, snapshot-2 after writing state2.txt.
+    """
+    with VirtualMachineForTests(
+        name="vm-snap-multi",
+        namespace=namespace.name,
+        client=admin_client,
+        run_strategy=VirtualMachine.RunStrategy.RERUNONFAILURE,
+        os_flavor=OS_FLAVOR_RHEL,
+        vm_instance_type=VirtualMachineClusterInstancetype(client=admin_client, name=U1_SMALL),
+        vm_preference=VirtualMachineClusterPreference(client=admin_client, name=RHEL10_PREFERENCE),
+        data_volume_template=data_volume_template_with_source_ref_dict(
+            data_source=rhel10_data_source_scope_session,
+            storage_class=snapshot_storage_class_name_scope_module,
+        ),
+    ) as vm:
+        running_vm(vm=vm)
+        write_file_via_ssh(vm=vm, filename="state1.txt", content="first-snapshot")
+        vm.stop(wait=True)
+        with VirtualMachineSnapshot(
+            name=f"snap-1-{vm.name}",
+            namespace=vm.namespace,
+            vm_name=vm.name,
+            client=admin_client,
+        ) as first_snapshot:
+            first_snapshot.wait_snapshot_done(timeout=TIMEOUT_10MIN)
+            running_vm(vm=vm)
+            write_file_via_ssh(vm=vm, filename="state2.txt", content="second-snapshot")
+            vm.stop(wait=True)
+            with VirtualMachineSnapshot(
+                name=f"snap-2-{vm.name}",
+                namespace=vm.namespace,
+                vm_name=vm.name,
+                client=admin_client,
+            ) as second_snapshot:
+                second_snapshot.wait_snapshot_done(timeout=TIMEOUT_10MIN)
+                yield vm, first_snapshot, second_snapshot
